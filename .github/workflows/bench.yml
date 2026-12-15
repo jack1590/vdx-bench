@@ -83,13 +83,30 @@ jobs:
       # B4-2: Csmith for the full matrix's b4-csmith set, three pinned Ubuntu packages, unpacked and never installed
       - if: ${{ inputs.full }}
         run: b/scripts/benchmark/b4/setup-csmith.sh
-      # the full matrix's cells and deadline, as full-matrix.yml's private shards, and its b4-csmith set with the
-      # night's fresh seeds, drawn from the private run's id
+      # B4-3: YARPGen version 2 for the b4-yarpgen set, our own build of the commit setup-yarpgen.sh pins. The cache holds
+      # upstream's source, the CMake tree and the built generator, all public material, keyed on the compilers and that
+      # script, with no restore-keys: a re-pin builds anew. A hit isn't hashed again. So the cache is saved only on a miss,
+      # right after the build the script checks and before any program runs, and only by these runs, on the default branch
+      - id: yarpgen-cache
+        if: ${{ inputs.full }}
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/yarpgen
+          key: yarpgen-${{ steps.tc.outputs.tc }}-${{ hashFiles('b/scripts/benchmark/b4/setup-yarpgen.sh') }}
+      - if: ${{ inputs.full }}
+        run: b/scripts/benchmark/b4/setup-yarpgen.sh "$HOME/.cache/yarpgen"
+      - if: ${{ inputs.full && steps.yarpgen-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/yarpgen
+          key: ${{ steps.yarpgen-cache.outputs.cache-primary-key }}
+      # the full matrix's cells and deadline, as full-matrix.yml's private shards, and its b4-csmith and b4-yarpgen sets
+      # with the night's fresh seeds, drawn from the private run's id
       - env:
           VDX_B4: "1"
         run: |
           full=()
-          [ "$FULL" = true ] && full=(--full --deadline 4200 --csmith "$CSMITH_ROOT" --fresh "$(jq -r .private_run_id "$RUNNER_TEMP/bundle.json")")
+          [ "$FULL" = true ] && full=(--full --deadline 4200 --csmith "$CSMITH_ROOT" --fresh "$(jq -r .private_run_id "$RUNNER_TEMP/bundle.json")" --yarpgen "$YARPGEN_ROOT")
           python3 b/scripts/benchmark/bench.py run --set elf --shard "$SHARD" --vdx "$RUNNER_TEMP/vdx" --out shard.json "${full[@]}"
       - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         if: ${{ !cancelled() && steps.bench-cache.outputs.cache-hit != 'true' }}
