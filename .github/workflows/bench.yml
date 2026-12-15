@@ -54,12 +54,40 @@ jobs:
           docker rm "$id"
           # vdx outside the workspace: never in a cached path or an artifact
           tar -xf "$RUNNER_TEMP/bundle.tar" -C "$RUNNER_TEMP" vdx bundle.json
-          mkdir b && tar -xf "$RUNNER_TEMP/bundle.tar" -C b --exclude vdx --exclude bundle.json
+          mkdir b && tar -xf "$RUNNER_TEMP/bundle.tar" -C b --exclude vdx --exclude bundle.json --exclude b3-oracle
           sum=$(sha256sum "$RUNNER_TEMP/vdx" | cut -d' ' -f1)
           [ "$(jq -r .vdx_sha256 "$RUNNER_TEMP/bundle.json")" = "$sum" ] || { echo "::error::vdx doesn't match the bundle's sha256"; exit 1; }
           [ "$(jq -r .full "$RUNNER_TEMP/bundle.json")" = "$FULL" ] || { echo "::error::the bundle was built for full=$(jq -r .full "$RUNNER_TEMP/bundle.json")"; exit 1; }
           echo "VDX_SHA256=$sum" >> "$GITHUB_ENV"
-          jq . "$RUNNER_TEMP/bundle.json"
+          # without the two directories of the private build: this log is public
+          jq 'del(.b3_src, .b3_tmp)' "$RUNNER_TEMP/bundle.json"
+      # B3's oracle (the private repo's tests/b3.rs, built there and never run there): the lifter's IR against this
+      # runner's CPU, on the PR set's shard 1. The private repo's rule for it is hosted GitHub Linux runners only, which
+      # this is. The binary reads helper.c and stub.S from, and has gcc write the helper to, the two directories cargo gave
+      # it at build time; the bundle names them. Its output goes to no log: it rides, encrypted, in this shard's scorecard,
+      # and the private gate reads the exit code and the line only a full run prints. A failed oracle doesn't fail this job.
+      - name: B3 oracle
+        if: ${{ !inputs.full && matrix.shard == 1 }}
+        env:
+          VDX_B3: "1"
+        run: |
+          want=$(jq -r '.b3_sha256 // ""' "$RUNNER_TEMP/bundle.json")
+          [ -n "$want" ] || { echo "this bundle has no B3 oracle"; exit 0; }
+          tar -xf "$RUNNER_TEMP/bundle.tar" -C "$RUNNER_TEMP" b3-oracle
+          sum=$(sha256sum "$RUNNER_TEMP/b3-oracle" | cut -d' ' -f1)
+          [ "$sum" = "$want" ] || { echo "::error::b3-oracle doesn't match the bundle's sha256"; exit 1; }
+          src=$(jq -r .b3_src "$RUNNER_TEMP/bundle.json"); tmp=$(jq -r .b3_tmp "$RUNNER_TEMP/bundle.json")
+          for d in "$src" "$tmp"; do
+            # never the workspace or a path a cache saves; the message names no path
+            [[ "$d" =~ ^/home/runner/[A-Za-z0-9._/-]+$ && "$d" != *..* && "$d" != "$GITHUB_WORKSPACE"* && "$d" != "$HOME/.cache"* ]] || { echo "::error::the bundle names a directory this step won't make"; exit 1; }
+          done
+          mkdir -p "$src/tests/b3" "$tmp"
+          cp b/tests/b3/helper.c b/tests/b3/stub.S "$src/tests/b3/"
+          rc=0
+          timeout 300 "$RUNNER_TEMP/b3-oracle" --nocapture the_ir_agrees_with_the_cpu > "$RUNNER_TEMP/b3.log" 2>&1 || rc=$?
+          tail -c 200000 "$RUNNER_TEMP/b3.log" > "$RUNNER_TEMP/b3.tail"
+          jq -n --argjson rc "$rc" --arg sum "$sum" --rawfile log "$RUNNER_TEMP/b3.tail" '{exit: $rc, sha256: $sum, log: $log}' > "$RUNNER_TEMP/b3.json"
+          echo "the oracle exited $rc"
       # the Rust cells need rustc 1.94.0 with the Linux std; b/rust-toolchain.toml selects it
       - run: rustup toolchain install 1.94.0 --profile minimal --no-self-update
       # keyed like the private ci.yml and full-matrix.yml shards
@@ -118,9 +146,11 @@ jobs:
       # what the private gate checks: this private commit, run and vdx, this run, this shard
       - run: |
           k=${SHARD%/*}
+          [ -f "$RUNNER_TEMP/b3.json" ] || echo null > "$RUNNER_TEMP/b3.json" # B3's result, on the shard that ran it
           jq --arg vdx "$VDX_SHA256" --arg digest "$DIGEST" --arg run "$GITHUB_RUN_ID" --arg shard "$SHARD" \
-            --slurpfile b "$RUNNER_TEMP/bundle.json" \
-            '.provenance = ($b[0] | {private_sha, private_run_id, private_run_attempt, full}) + {vdx_sha256: $vdx, digest: $digest, public_run_id: $run, shard: $shard}' \
+            --slurpfile b "$RUNNER_TEMP/bundle.json" --slurpfile b3 "$RUNNER_TEMP/b3.json" \
+            '.provenance = ($b[0] | {private_sha, private_run_id, private_run_attempt, full}) + {vdx_sha256: $vdx, digest: $digest, public_run_id: $run, shard: $shard}
+              | if $b3[0] then .b3 = $b3[0] else . end' \
             shard.json > "shard-$k.json"
           jq .provenance "shard-$k.json"
           openssl cms -encrypt -binary -aes256 -in "shard-$k.json" -outform DER -out "shard-$k.json.cms" \
